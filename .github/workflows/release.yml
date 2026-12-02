@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: package (${{ matrix.target }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+      - name: Build and package
+        shell: pwsh
+        run: ./scripts/package.ps1 -Target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+      - name: Create checksums and release notes
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $ver = $tag.TrimStart('v')
+          Set-Location dist
+          $sums = Get-ChildItem *.zip | Sort-Object Name | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          }
+          $sums | Set-Content -Encoding ascii SHA256SUMS.txt
+          Set-Location ..
+
+          # CHANGELOG section for this version.
+          $lines = Get-Content CHANGELOG.md
+          $start = ($lines | Select-String -Pattern ("^## \[" + [regex]::Escape($ver) + "\]") | Select-Object -First 1).LineNumber
+          $section = @()
+          if ($start) {
+            for ($i = $start; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match '^## \[') { break }
+              $section += $lines[$i]
+            }
+          } else {
+            $section = @("Release $tag")
+          }
+
+          $base = "https://github.com/${{ github.repository }}/releases/download/$tag"
+          $notes = @()
+          $notes += $section
+          $notes += ''
+          $notes += '### Downloads'
+          $notes += ''
+          $notes += '| Flavour | x64 (Intel/AMD) | ARM64 |'
+          $notes += '| --- | --- | --- |'
+          $notes += "| **Full** (GUI + right-click menu + installer) | [sticksmith-$ver-windows-x64.zip]($base/sticksmith-$ver-windows-x64.zip) | [sticksmith-$ver-windows-arm64.zip]($base/sticksmith-$ver-windows-arm64.zip) |"
+          $notes += "| CLI only | [sticksmith-cli-$ver-windows-x64.zip]($base/sticksmith-cli-$ver-windows-x64.zip) | [sticksmith-cli-$ver-windows-arm64.zip]($base/sticksmith-cli-$ver-windows-arm64.zip) |"
+          $notes += ''
+          $notes += 'Builds are unsigned: Windows SmartScreen may warn on first run. SHA-256 checksums are in `SHA256SUMS.txt`.'
+          $notes | Set-Content -Encoding utf8 release-notes.md
+      - name: Create GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" (Get-ChildItem dist -File).FullName --title "Sticksmith ${{ github.ref_name }}" --notes-file release-notes.md
