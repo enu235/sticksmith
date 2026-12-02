@@ -3,9 +3,22 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to release, e.g. v1.2.3 (use when the tag push did not start this workflow)'
+        required: true
+        type: string
 
 permissions:
   contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   package:
@@ -17,6 +30,9 @@ jobs:
         target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Always build the code of the tag, also when started manually from another ref.
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
       - name: Install Rust target
         run: rustup target add ${{ matrix.target }}
       - name: Build and package
@@ -33,53 +49,35 @@ jobs:
     needs: package
     runs-on: windows-latest
     steps:
+      # Default checkout (the workflow's own commit): the notes tooling and template
+      # always come from the version of the workflow that is running.
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: dist-*
           merge-multiple: true
-      - name: Create checksums and release notes
+      - name: Generate release notes
         shell: pwsh
         run: |
-          $tag = '${{ github.ref_name }}'
-          $ver = $tag.TrimStart('v')
-          Set-Location dist
-          $sums = Get-ChildItem *.zip | Sort-Object Name | ForEach-Object {
-            '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
-          }
-          $sums | Set-Content -Encoding ascii SHA256SUMS.txt
-          Set-Location ..
-
-          # CHANGELOG section for this version.
-          $lines = Get-Content CHANGELOG.md
-          $start = ($lines | Select-String -Pattern ("^## \[" + [regex]::Escape($ver) + "\]") | Select-Object -First 1).LineNumber
-          $section = @()
-          if ($start) {
-            for ($i = $start; $i -lt $lines.Count; $i++) {
-              if ($lines[$i] -match '^## \[') { break }
-              $section += $lines[$i]
-            }
-          } else {
-            $section = @("Release $tag")
-          }
-
-          $base = "https://github.com/${{ github.repository }}/releases/download/$tag"
-          $notes = @()
-          $notes += $section
-          $notes += ''
-          $notes += '### Downloads'
-          $notes += ''
-          $notes += '| Flavour | x64 (Intel/AMD) | ARM64 |'
-          $notes += '| --- | --- | --- |'
-          $notes += "| **Full** (GUI + right-click menu + installer) | [sticksmith-$ver-windows-x64.zip]($base/sticksmith-$ver-windows-x64.zip) | [sticksmith-$ver-windows-arm64.zip]($base/sticksmith-$ver-windows-arm64.zip) |"
-          $notes += "| CLI only | [sticksmith-cli-$ver-windows-x64.zip]($base/sticksmith-cli-$ver-windows-x64.zip) | [sticksmith-cli-$ver-windows-arm64.zip]($base/sticksmith-cli-$ver-windows-arm64.zip) |"
-          $notes += ''
-          $notes += 'Builds are unsigned: Windows SmartScreen may warn on first run. SHA-256 checksums are in `SHA256SUMS.txt`.'
-          $notes | Set-Content -Encoding utf8 release-notes.md
+          ./scripts/release-notes.ps1 -Tag $env:TAG -DistDir dist -OutFile release-notes.md -TitleFile release-title.txt
+          # Show a preview of the notes on the run summary page.
+          Get-Content release-notes.md -Raw -Encoding UTF8 | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8
       - name: Create GitHub release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ github.ref_name }}" (Get-ChildItem dist -File).FullName --title "Sticksmith ${{ github.ref_name }}" --notes-file release-notes.md
+          # A repeated run (for example a delayed tag event after a manual dispatch) must not change an existing release.
+          $ErrorActionPreference = 'Continue'
+          $null = gh release view $env:TAG 2>&1
+          $exists = ($LASTEXITCODE -eq 0)
+          $global:LASTEXITCODE = 0
+          if ($exists) {
+            Write-Host "::warning::Release $env:TAG already exists; leaving it unchanged"
+            exit 0
+          }
+          $files = @(Get-ChildItem dist -File | ForEach-Object { $_.FullName })
+          $title = (Get-Content release-title.txt -Raw -Encoding UTF8).Trim()
+          gh release create $env:TAG @files --title $title --notes-file release-notes.md --verify-tag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
