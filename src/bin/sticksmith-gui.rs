@@ -9,14 +9,17 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use sticksmith::copy::Cancelled;
 use sticksmith::win::{self, DiskInfo};
-use sticksmith::writer::{self, human_size, Options, Phase};
+use sticksmith::plan::{self, FileSystem, Layout, FAT32_PART_MAX, MIB};
+use sticksmith::writer::{
+    self, human_size, BiosBoot, BootTarget, FileCopyInfo, ImageKind, Mode, Options, Phase, WriteSummary,
+};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -69,6 +72,9 @@ const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_DEVICECHANGE: u32 = 0x0219;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APP_DONE: u32 = 0x8001;
+const WM_APP_INSPECT: u32 = 0x8002;
+const WM_APP_SCAN: u32 = 0x8003;
+const BN_CLICKED: u32 = 0;
 
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_GETCURSEL: u32 = 0x0147;
@@ -103,6 +109,8 @@ const TRANSPARENT: i32 = 1;
 const ID_BROWSE: i32 = 101;
 const ID_COMBO: i32 = 102;
 const ID_VERIFY: i32 = 103;
+const ID_FS: i32 = 104;
+const ID_COPY: i32 = 105;
 const ID_WRITE: i32 = 1; // IDOK
 const ID_CLOSE: i32 = 2; // IDCANCEL
 
@@ -111,7 +119,7 @@ const TIMER_DEVICE: usize = 2;
 
 const TITLE: &str = "Write image to USB drive";
 const CLIENT_W: i32 = 480;
-const CLIENT_H: i32 = 354;
+const CLIENT_H: i32 = 458;
 
 // ---- helpers ----
 fn w(s: &str) -> Vec<u16> {
@@ -146,19 +154,67 @@ struct Shared {
     done: AtomicU64,
     total: AtomicU64,
     cancel: AtomicBool,
-    result: Mutex<Option<anyhow::Result<()>>>,
+    result: Mutex<Option<anyhow::Result<WriteSummary>>>,
+    /// Result of the latest image inspection, tagged with its generation.
+    inspect: Mutex<Option<(u32, anyhow::Result<ImageKind>)>>,
+    inspect_gen: AtomicU32,
+    /// Result of a file-copy scan (copy forced on an image not detected as one).
+    scan: Mutex<Option<(u32, anyhow::Result<FileCopyInfo>)>>,
+}
+
+enum KindState {
+    None,
+    Checking,
+    Ready(ImageKind),
+    Failed(String),
+}
+
+/// File-copy scan of an image whose detection chose raw (only when the user ticks the box).
+enum ScanState {
+    None,
+    Checking,
+    Ready(FileCopyInfo),
+    Failed(String),
+}
+
+/// What the dialog shows for the current image and choices.
+#[derive(Default)]
+struct View {
+    /// Line under the image path: the plan, or the problem that blocks it.
+    info: String,
+    info_error: bool,
+    /// Red warning (raw Windows image, forced file copy, unrecognized image).
+    warning: String,
+    /// Grey note: what the boot target does, or the boot caveat of an exFAT-only layout.
+    note: String,
+    /// The image can be written with the current choices.
+    ready: bool,
+    /// Write as a file copy.
+    copy: bool,
+    /// The image is a Windows installer, so the boot target dropdown applies.
+    windows: bool,
+    /// One FAT32 partition on a drive above the FAT32 size limit (the rest stays unused).
+    fat_cap: bool,
+    /// The partitions of a file copy.
+    layout: Option<Layout>,
+    checking: bool,
 }
 
 struct Ctl {
     image_lbl: Cell<HWND>,
     path: Cell<HWND>,
     size: Cell<HWND>,
+    info: Cell<HWND>,
     browse: Cell<HWND>,
     target_lbl: Cell<HWND>,
     combo: Cell<HWND>,
+    copy: Cell<HWND>,
     verify: Cell<HWND>,
+    fs_lbl: Cell<HWND>,
+    fs_combo: Cell<HWND>,
     warn: Cell<HWND>,
     boot: Cell<HWND>,
+    note: Cell<HWND>,
     status: Cell<HWND>,
     progress: Cell<HWND>,
     write: Cell<HWND>,
@@ -173,7 +229,11 @@ struct App {
     elevated: bool,
     image: RefCell<Option<PathBuf>>,
     image_len: Cell<u64>,
-    hybrid: Cell<bool>,
+    kind: RefCell<KindState>,
+    scan: RefCell<ScanState>,
+    info_error: Cell<bool>,
+    /// The first notice line holds the red warning (otherwise it holds the grey note).
+    boot_red: Cell<bool>,
     targets: RefCell<Vec<DiskInfo>>,
     notice: RefCell<String>,
     busy: Cell<bool>,
@@ -194,18 +254,23 @@ fn app() -> Option<&'static App> {
 }
 
 impl App {
-    fn controls(&self) -> [HWND; 13] {
+    fn controls(&self) -> [HWND; 18] {
         let c = &self.ctl;
         [
             c.image_lbl.get(),
             c.path.get(),
             c.size.get(),
+            c.info.get(),
             c.browse.get(),
             c.target_lbl.get(),
             c.combo.get(),
+            c.copy.get(),
             c.verify.get(),
+            c.fs_lbl.get(),
+            c.fs_combo.get(),
             c.warn.get(),
             c.boot.get(),
+            c.note.get(),
             c.status.get(),
             c.progress.get(),
             c.write.get(),
@@ -287,12 +352,17 @@ unsafe fn run(elevated: bool, image: Option<PathBuf>) {
             image_lbl: Cell::new(null_mut()),
             path: Cell::new(null_mut()),
             size: Cell::new(null_mut()),
+            info: Cell::new(null_mut()),
             browse: Cell::new(null_mut()),
             target_lbl: Cell::new(null_mut()),
             combo: Cell::new(null_mut()),
+            copy: Cell::new(null_mut()),
             verify: Cell::new(null_mut()),
+            fs_lbl: Cell::new(null_mut()),
+            fs_combo: Cell::new(null_mut()),
             warn: Cell::new(null_mut()),
             boot: Cell::new(null_mut()),
+            note: Cell::new(null_mut()),
             status: Cell::new(null_mut()),
             progress: Cell::new(null_mut()),
             write: Cell::new(null_mut()),
@@ -303,7 +373,10 @@ unsafe fn run(elevated: bool, image: Option<PathBuf>) {
         elevated,
         image: RefCell::new(None),
         image_len: Cell::new(0),
-        hybrid: Cell::new(true),
+        kind: RefCell::new(KindState::None),
+        scan: RefCell::new(ScanState::None),
+        info_error: Cell::new(false),
+        boot_red: Cell::new(false),
         targets: RefCell::new(Vec::new()),
         notice: RefCell::new(String::new()),
         busy: Cell::new(false),
@@ -314,6 +387,9 @@ unsafe fn run(elevated: bool, image: Option<PathBuf>) {
             total: AtomicU64::new(0),
             cancel: AtomicBool::new(false),
             result: Mutex::new(None),
+            inspect: Mutex::new(None),
+            inspect_gen: AtomicU32::new(0),
+            scan: Mutex::new(None),
         }),
         worker: RefCell::new(None),
         phase_start: Cell::new((255, Instant::now())),
@@ -421,6 +497,7 @@ unsafe fn create_controls(app: &App, hwnd: HWND) {
     c.image_lbl.set(child(hwnd, "STATIC", "Image file:", SS_LEFT, -1));
     c.path.set(child(hwnd, "STATIC", "", SS_PATHELLIPSIS | SS_SUNKEN | SS_CENTERIMAGE, -1));
     c.size.set(child(hwnd, "STATIC", "", SS_LEFT, -1));
+    c.info.set(child(hwnd, "STATIC", "", SS_LEFT, -1));
     c.browse.set(child(hwnd, "BUTTON", "Browse\u{2026}", WS_TABSTOP | BS_PUSHBUTTON, ID_BROWSE));
     c.target_lbl.set(child(hwnd, "STATIC", "Target drive:", SS_LEFT, -1));
     c.combo.set(child(
@@ -430,10 +507,26 @@ unsafe fn create_controls(app: &App, hwnd: HWND) {
         WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_HASSTRINGS,
         ID_COMBO,
     ));
+    c.copy.set(child(hwnd, "BUTTON", "Copy files (Windows installer)", WS_TABSTOP | BS_AUTOCHECKBOX, ID_COPY));
+    c.fs_lbl.set(child(hwnd, "STATIC", "Boot target:", SS_LEFT, -1));
+    c.fs_combo.set(child(
+        hwnd,
+        "COMBOBOX",
+        "",
+        WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_HASSTRINGS,
+        ID_FS,
+    ));
+    for t in BootTarget::ALL {
+        let l = w(t.ui_label());
+        SendMessageW(c.fs_combo.get(), CB_ADDSTRING, 0, l.as_ptr() as LPARAM);
+    }
+    // Index 0 is the default (UEFI).
+    SendMessageW(c.fs_combo.get(), CB_SETCURSEL, 0, 0);
     c.verify.set(child(hwnd, "BUTTON", "Verify after writing", WS_TABSTOP | BS_AUTOCHECKBOX, ID_VERIFY));
     SendMessageW(c.verify.get(), BM_SETCHECK, 1, 0);
     c.warn.set(child(hwnd, "STATIC", "All data on the selected drive will be erased.", SS_LEFT, -1));
     c.boot.set(child(hwnd, "STATIC", "", SS_LEFT, -1));
+    c.note.set(child(hwnd, "STATIC", "", SS_LEFT, -1));
     c.status.set(child(hwnd, "STATIC", "", SS_LEFT, -1));
     c.progress.set(child(hwnd, "msctls_progress32", "", 0, -1));
     SendMessageW(c.progress.get(), PBM_SETRANGE32, 0, 1000);
@@ -443,20 +536,25 @@ unsafe fn create_controls(app: &App, hwnd: HWND) {
 
 unsafe fn layout(app: &App) {
     // (x, y, w, h) at 96 DPI, same order as App::controls().
-    let rects: [(i32, i32, i32, i32); 13] = [
-        (16, 16, 448, 18),
-        (16, 36, 336, 24),
-        (16, 64, 448, 18),
-        (364, 34, 100, 28),
-        (16, 94, 448, 18),
-        (16, 114, 448, 240),
-        (16, 148, 448, 22),
-        (16, 180, 448, 20),
-        (16, 204, 448, 40),
-        (16, 256, 448, 18),
-        (16, 280, 448, 20),
-        (264, 316, 96, 28),
-        (368, 316, 96, 28),
+    let rects: [(i32, i32, i32, i32); 18] = [
+        (16, 16, 448, 18),    // image label
+        (16, 36, 336, 24),    // path
+        (16, 64, 448, 18),    // size
+        (16, 84, 448, 36),    // info (plan / problem)
+        (364, 34, 100, 28),   // browse
+        (16, 130, 448, 18),   // target label
+        (16, 150, 448, 240),  // target combo
+        (16, 184, 260, 22),   // copy files checkbox
+        (300, 184, 164, 22),  // verify
+        (34, 216, 76, 18),    // boot target label (indented under the checkbox)
+        (110, 212, 354, 120), // boot target combo
+        (16, 246, 448, 36),   // erase warning
+        (16, 282, 448, 36),   // red warning, or the boot note when there is no warning
+        (16, 318, 448, 36),   // boot note when there is a warning
+        (16, 360, 448, 18),   // status
+        (16, 384, 448, 20),   // progress
+        (264, 418, 96, 28),   // write
+        (368, 418, 96, 28),   // close
     ];
     for (h, (x, y, ww, hh)) in app.controls().iter().zip(rects) {
         MoveWindow(*h, app.s(x), app.s(y), app.s(ww), app.s(hh), 1);
@@ -492,27 +590,22 @@ unsafe fn apply_font(app: &App) {
 // ---- state updates ----
 fn set_image(app: &App, path: PathBuf) {
     app.notice.borrow_mut().clear();
+    *app.scan.borrow_mut() = ScanState::None;
     match writer::image_len(&path) {
         Ok(len) => {
             app.image_len.set(len);
-            app.hybrid.set(writer::has_boot_signature(&path).unwrap_or(true));
             set_text(app.ctl.path.get(), &path.display().to_string());
             set_text(app.ctl.size.get(), &format!("Size: {}", human_size(len)));
-            set_text(
-                app.ctl.boot.get(),
-                if app.hybrid.get() {
-                    ""
-                } else {
-                    "This image may not boot from USB (e.g. Windows install ISOs) \u{2014} use Rufus or the Media Creation Tool for those."
-                },
-            );
-            *app.image.borrow_mut() = Some(path);
+            *app.image.borrow_mut() = Some(path.clone());
+            start_inspect(app, path);
         }
         Err(e) => {
             *app.image.borrow_mut() = None;
+            // Invalidate any inspection or scan still running for the previous image.
+            app.shared.inspect_gen.fetch_add(1, Ordering::SeqCst);
+            *app.kind.borrow_mut() = KindState::None;
             set_text(app.ctl.path.get(), "");
             set_text(app.ctl.size.get(), "");
-            set_text(app.ctl.boot.get(), "");
             *app.notice.borrow_mut() = format!("{e:#}");
         }
     }
@@ -520,6 +613,163 @@ fn set_image(app: &App, path: PathBuf) {
     unsafe { SendMessageW(app.ctl.progress.get(), PBM_SETPOS, 0, 0) };
     refresh_targets(app);
     update_state(app);
+}
+
+/// Inspect the image on a worker thread (mounting a Windows ISO takes a few seconds).
+fn start_inspect(app: &App, path: PathBuf) {
+    *app.kind.borrow_mut() = KindState::Checking;
+    let shared = app.shared.clone();
+    let generation = shared.inspect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    *shared.inspect.lock().unwrap() = None;
+    let hwnd_raw = app.hwnd.get() as isize;
+    std::thread::spawn(move || {
+        let res = writer::inspect(&path);
+        if shared.inspect_gen.load(Ordering::SeqCst) == generation {
+            *shared.inspect.lock().unwrap() = Some((generation, res));
+            // SAFETY: PostMessageW is safe to call from any thread.
+            unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_INSPECT, 0, 0) };
+        }
+    });
+}
+
+fn on_inspected(app: &App) {
+    let Some((generation, res)) = app.shared.inspect.lock().unwrap().take() else { return };
+    if generation != app.shared.inspect_gen.load(Ordering::SeqCst) {
+        return;
+    }
+    // Tick "Copy files" when the image was detected as a Windows setup (or other
+    // non-hybrid UEFI) image; the user can change it.
+    let auto = matches!(&res, Ok(k) if plan::auto_copy(k));
+    // SAFETY: window handle call on the UI thread.
+    unsafe { SendMessageW(app.ctl.copy.get(), BM_SETCHECK, auto as usize, 0) };
+    *app.kind.borrow_mut() = match res {
+        Ok(k) => KindState::Ready(k),
+        Err(e) => KindState::Failed(format!("{e:#}")),
+    };
+    update_state(app);
+}
+
+/// Scan the image's files on a worker thread when the user forces a file copy.
+fn start_scan(app: &App) {
+    let Some(path) = app.image.borrow().clone() else { return };
+    *app.scan.borrow_mut() = ScanState::Checking;
+    let shared = app.shared.clone();
+    let generation = shared.inspect_gen.load(Ordering::SeqCst);
+    *shared.scan.lock().unwrap() = None;
+    let hwnd_raw = app.hwnd.get() as isize;
+    std::thread::spawn(move || {
+        let res = writer::scan_for_copy(&path);
+        if shared.inspect_gen.load(Ordering::SeqCst) == generation {
+            *shared.scan.lock().unwrap() = Some((generation, res));
+            // SAFETY: PostMessageW is safe to call from any thread.
+            unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_SCAN, 0, 0) };
+        }
+    });
+}
+
+fn on_scanned(app: &App) {
+    let Some((generation, res)) = app.shared.scan.lock().unwrap().take() else { return };
+    if generation != app.shared.inspect_gen.load(Ordering::SeqCst) {
+        return;
+    }
+    *app.scan.borrow_mut() = match res {
+        Ok(i) => ScanState::Ready(i),
+        Err(e) => ScanState::Failed(format!("{e:#}")),
+    };
+    update_state(app);
+}
+
+fn on_copy_clicked(app: &App) {
+    let need_scan = copy_checked(app)
+        && matches!(*app.scan.borrow(), ScanState::None)
+        && matches!(&*app.kind.borrow(), KindState::Ready(k) if !plan::auto_copy(k));
+    if need_scan {
+        start_scan(app);
+    }
+    update_state(app);
+}
+
+fn copy_checked(app: &App) -> bool {
+    // SAFETY: window handle call on the UI thread.
+    unsafe { SendMessageW(app.ctl.copy.get(), BM_GETCHECK, 0, 0) == 1 }
+}
+
+/// Plan, warnings and readiness for the current image, checkbox and boot target.
+fn view(app: &App) -> View {
+    let mut v = View::default();
+    let kind_state = app.kind.borrow();
+    let kind = match &*kind_state {
+        KindState::None => return v,
+        KindState::Checking => {
+            v.info = "Checking image\u{2026}".to_string();
+            v.checking = true;
+            return v;
+        }
+        KindState::Failed(msg) => {
+            v.info = msg.clone();
+            v.info_error = true;
+            return v;
+        }
+        KindState::Ready(k) => k,
+    };
+    if !copy_checked(app) {
+        v.info = if matches!(kind, ImageKind::Hybrid) {
+            "Hybrid image: it will be written byte for byte."
+        } else {
+            "The image will be written raw, byte for byte."
+        }
+        .to_string();
+        v.warning = plan::mode_warning(kind, false, None).unwrap_or_default().to_string();
+        v.ready = true;
+        return v;
+    }
+    let scan = app.scan.borrow();
+    let info: &FileCopyInfo = match (kind, &*scan) {
+        (ImageKind::FileCopy(i), _) => i,
+        (_, ScanState::Ready(i)) => i,
+        (_, ScanState::Failed(msg)) => {
+            v.info = msg.clone();
+            v.info_error = true;
+            return v;
+        }
+        (_, ScanState::None | ScanState::Checking) => {
+            v.info = "Checking image\u{2026}".to_string();
+            v.checking = true;
+            return v;
+        }
+    };
+    let target = selected_target(app);
+    // Before a drive is chosen only the size-independent parts of the plan are shown.
+    let disk_size = selected_disk(app).map(|d| d.size);
+    v.copy = true;
+    v.windows = info.windows;
+    v.warning = plan::mode_warning(kind, true, Some(info)).unwrap_or_default().to_string();
+    match plan::plan_layout(info, target, disk_size.unwrap_or(u64::MAX / 2)) {
+        Ok(l) => {
+            v.info = l.describe(info);
+            v.ready = true;
+            v.note = if info.windows { target.note().to_string() } else { l.warning.clone().unwrap_or_default() };
+            v.fat_cap = l.parts.len() == 1
+                && l.parts[0].fs == FileSystem::Fat32
+                && disk_size.is_some_and(|n| n > FAT32_PART_MAX + 2 * MIB);
+            v.layout = Some(l);
+        }
+        Err(e) => {
+            v.info = format!("{e:#}");
+            v.info_error = true;
+        }
+    }
+    v
+}
+
+/// Boot target chosen in the dropdown (order of `BootTarget::ALL`).
+fn selected_target(app: &App) -> BootTarget {
+    // SAFETY: window handle call on the UI thread.
+    let idx = unsafe { SendMessageW(app.ctl.fs_combo.get(), CB_GETCURSEL, 0, 0) };
+    usize::try_from(idx)
+        .ok()
+        .and_then(|i| BootTarget::ALL.get(i).copied())
+        .unwrap_or_default()
 }
 
 fn disk_label(d: &DiskInfo) -> String {
@@ -572,6 +822,15 @@ fn update_state(app: &App) {
     let has_image = app.image.borrow().is_some();
     let n = app.targets.borrow().len();
     let notice = app.notice.borrow().clone();
+    let v = view(app);
+    app.info_error.set(v.info_error);
+    set_text(app.ctl.info.get(), &v.info);
+    // Two notice lines: the red warning first, then the grey boot note. Without a warning
+    // the note moves up so no empty line sits between them.
+    let (first, second) = if v.warning.is_empty() { (&v.note, "") } else { (&v.warning, v.note.as_str()) };
+    app.boot_red.set(!v.warning.is_empty());
+    set_text(app.ctl.boot.get(), first);
+    set_text(app.ctl.note.get(), second);
     let status = if !notice.is_empty() {
         notice
     } else if !app.elevated {
@@ -582,16 +841,30 @@ fn update_state(app: &App) {
         }.to_string()
     } else if !has_image {
         "Choose an image file.".to_string()
+    } else if v.checking {
+        "Checking image\u{2026}".to_string()
+    } else if !v.ready {
+        "This image cannot be written with these settings.".to_string()
     } else if n == 0 {
         "Insert a USB drive.".to_string()
     } else {
         "Ready.".to_string()
     };
     set_text(app.ctl.status.get(), &status);
-    enable(app.ctl.write.get(), app.elevated && has_image && n > 0);
+    enable(app.ctl.write.get(), app.elevated && has_image && n > 0 && v.ready);
+    let cap_note = if v.fat_cap {
+        format!(" On drives larger than {0} only the first {0} is used (FAT32 limit).", human_size(FAT32_PART_MAX))
+    } else {
+        String::new()
+    };
+    set_text(app.ctl.warn.get(), &format!("All data on the selected drive will be erased.{cap_note}"));
     enable(app.ctl.combo.get(), n > 0);
     enable(app.ctl.browse.get(), true);
     enable(app.ctl.verify.get(), true);
+    let kind_ready = matches!(*app.kind.borrow(), KindState::Ready(_));
+    enable(app.ctl.copy.get(), kind_ready);
+    // The boot target only matters for Windows installers.
+    enable(app.ctl.fs_combo.get(), kind_ready && copy_checked(app) && v.windows);
     set_text(app.ctl.close.get(), "Close");
 }
 
@@ -628,21 +901,44 @@ fn start_write(app: &App) {
     let hwnd = app.hwnd.get();
     let letters = if disk.letters.is_empty() { "(no drive letter)".to_string() } else { disk.letters.join(", ") };
     let name = image.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let text = format!(
-        "All data on drive {letters} ({}, {}, Disk {}) will be erased.\n\nWrite \"{name}\" to this drive?",
+    let v = view(app);
+    if !v.ready {
+        return;
+    }
+    let file_copy = v.copy;
+    let target = selected_target(app);
+    let mut text = format!(
+        "All data on drive {letters} ({}, {}, Disk {}) will be erased.\n\n",
         disk.model,
         human_size(disk.size),
         disk.number
     );
+    if let Some(l) = v.layout.as_ref().filter(|_| file_copy) {
+        text.push_str(&format!(
+            "The drive will be partitioned ({}) and formatted, and the files of \"{name}\" copied to it.
+",
+            l.format_text()
+        ));
+        if v.fat_cap {
+            text.push_str(&format!(
+                "On drives larger than {0} only the first {0} is used (FAT32 limit); the rest stays unallocated.
+",
+                human_size(FAT32_PART_MAX)
+            ));
+        }
+        if let Some(w) = &l.warning {
+            text.push_str(&format!("{w}
+"));
+        }
+    } else {
+        text.push_str(&format!("\"{name}\" will be written raw, byte for byte.\n"));
+    }
+    if !v.warning.is_empty() {
+        text.push_str(&format!("\nWarning: {}\n", v.warning));
+    }
+    text.push_str("\nContinue?");
     if msg_box(hwnd, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
         return;
-    }
-    if !app.hybrid.get() {
-        let t = "This image has no boot signature and may not boot from USB when written raw \
-                 (for example Windows install ISOs). Write it anyway?";
-        if msg_box(hwnd, t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
-            return;
-        }
     }
     // SAFETY: window handle call on the UI thread.
     let verify = unsafe { SendMessageW(app.ctl.verify.get(), BM_GETCHECK, 0, 0) } == 1;
@@ -661,11 +957,14 @@ fn start_write(app: &App) {
     enable(app.ctl.combo.get(), false);
     enable(app.ctl.browse.get(), false);
     enable(app.ctl.verify.get(), false);
+    enable(app.ctl.copy.get(), false);
+    enable(app.ctl.fs_combo.get(), false);
     set_text(app.ctl.close.get(), "Cancel");
     set_text(app.ctl.status.get(), "Starting\u{2026}");
 
     let hwnd_raw = hwnd as isize;
-    let opts = Options { verify, allow_non_usb: false };
+    let mode = if file_copy { Mode::FileCopy } else { Mode::Raw };
+    let opts = Options { verify, allow_non_usb: false, mode, target };
     let handle = std::thread::spawn(move || {
         let res = writer::write_image(
             &image,
@@ -678,6 +977,10 @@ fn start_write(app: &App) {
                         Phase::Verifying => 1,
                         Phase::Preparing => 2,
                         Phase::Finalizing => 3,
+                        Phase::Copying => 4,
+                        Phase::Splitting => 5,
+                        Phase::Formatting => 6,
+                        Phase::BootCode => 7,
                     },
                     Ordering::Relaxed,
                 );
@@ -716,14 +1019,21 @@ fn update_progress(app: &App) {
         0 => "Writing",
         1 => "Verifying",
         2 => "Preparing drive",
+        4 => "Copying files",
+        5 => "Splitting install.wim",
+        6 => "Partitioning and formatting",
+        7 => "Installing BIOS boot code",
+        // File-copy mode reports Finalizing with no total: the drive letter step.
+        3 if total == 0 => "Assigning drive letter",
         _ => "Finalizing",
     };
     if sh.cancel.load(Ordering::Relaxed) {
         set_text(app.ctl.status.get(), "Cancelling\u{2026}");
     } else {
         let text = match phase {
-            2 => format!("{verb}\u{2026}"),
-            3 => format!("{verb}\u{2026} {pct}%"),
+            2 | 6 | 7 => format!("{verb}\u{2026}"),
+            3 if total == 0 => format!("{verb}\u{2026}"),
+            3 | 5 => format!("{verb}\u{2026} {pct}%"),
             _ => format!("{verb}\u{2026} {pct}%  ({mbps:.1} MB/s)"),
         };
         set_text(app.ctl.status.get(), &text);
@@ -755,11 +1065,27 @@ fn on_done(app: &App) {
 
     let mut popup: Option<(String, u32)> = None;
     match res {
-        Ok(()) => {
+        Ok(summary) => {
             *app.notice.borrow_mut() = "Done \u{2014} the drive is ready.".to_string();
             // SAFETY: window handle call on the UI thread.
             unsafe { SendMessageW(app.ctl.progress.get(), PBM_SETPOS, 1000, 0) };
-            popup = Some(("The image was written successfully.".to_string(), MB_OK | MB_ICONINFORMATION));
+            let msg = if summary.file_copy {
+                format!("The drive is {}.", summary.ready_text())
+            } else {
+                "The image was written successfully.".to_string()
+            };
+            match &summary.bios_boot {
+                Some(BiosBoot::Failed(_)) => {
+                    *app.notice.borrow_mut() =
+                        "Done, but the BIOS boot code could not be installed (UEFI PCs only).".to_string();
+                    popup = Some((
+                        format!("{msg}\n\n{}", summary.bios_boot.as_ref().map(BiosBoot::message).unwrap_or_default()),
+                        MB_OK | MB_ICONWARNING,
+                    ));
+                }
+                Some(b) => popup = Some((format!("{msg}\n\n{}", b.message()), MB_OK | MB_ICONINFORMATION)),
+                None => popup = Some((msg, MB_OK | MB_ICONINFORMATION)),
+            }
         }
         Err(e) if e.downcast_ref::<Cancelled>().is_some() => {
             *app.notice.borrow_mut() =
@@ -820,6 +1146,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.notice.borrow_mut().clear();
                     update_state(app);
                 }
+                ID_FS if code == CBN_SELCHANGE => update_state(app),
+                ID_COPY if code == BN_CLICKED => on_copy_clicked(app),
                 ID_WRITE => start_write(app),
                 ID_CLOSE => {
                     if app.busy.get() {
@@ -856,9 +1184,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             on_done(app);
             0
         }
+        WM_APP_INSPECT => {
+            on_inspected(app);
+            0
+        }
+        WM_APP_SCAN => {
+            on_scanned(app);
+            0
+        }
         WM_CTLCOLORSTATIC => {
             let hdc = wp as HDC;
-            let color = if lp as HWND == app.ctl.boot.get() {
+            let target = lp as HWND;
+            let color = if (target == app.ctl.boot.get() && app.boot_red.get())
+                || (target == app.ctl.info.get() && app.info_error.get())
+            {
                 0x0000_00C0 // RGB(192, 0, 0)
             } else {
                 GetSysColor(COLOR_WINDOWTEXT)
