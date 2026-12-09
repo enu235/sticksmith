@@ -1,6 +1,6 @@
 [package]
 name = "sticksmith"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Forge bootable USB sticks from the Windows right-click menu, with read-back verification"
 license = "MIT"
