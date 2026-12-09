@@ -5,6 +5,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- File-copy mode for Windows setup ISOs (and other non-hybrid UEFI ISOs). Sticksmith inspects the image: a hybrid image (`0x55AA` at bytes 510-511) is still written raw; a non-hybrid ISO is mounted read-only (no admin rights needed) and counts as a file-copy image if it has `efi\boot\boot*.efi`, and as a Windows setup image if it also has `sources\boot.wim` or `sources\install.wim|esd|swm`.
+- File-copy write sequence: wipe, write an MBR natively (partitions from 1 MiB, type `0x0C` for FAT32, `0x07` for exFAT), format each partition with `Format-Volume`, copy the files, split `install.wim` for the older BIOS target, verify every copied file byte for byte after dismounting the volumes, then assign drive letters.
+- Boot target choice for Windows images. **UEFI: FAT32 boot + exFAT** (default): when a file is over 4 GB, an active FAT32 boot partition `BOOT` (at least 2 GiB) holds only the boot files (boot manager, `boot\`, `efi\`, root files, `sources\boot.wim`; not `SetupHost.exe`, which Windows Setup uses to locate its media), and an exFAT partition (`WIN-X64`, `WIN-ARM64`, `WIN-X86`) holds a full copy, so nothing is split; UEFI firmware reads only FAT32 and Windows Setup finds `install.wim` on the second partition. If every file fits on FAT32 the stick has one FAT32 partition (old Windows can't see a second partition on a USB stick). **Older BIOS PCs: FAT32, install.wim split**: one FAT32 partition (capped at 32,000 MiB), `install.wim` over 4 GB split with `Dism /Split-Image /FileSize:3800`; the `.swm` parts are SHA-256 hashed, re-hashed during verify and checked with `Dism /Get-ImageInfo`. Other UEFI images ignore the choice: one FAT32 partition, or one exFAT partition with a warning if a file is over 4 GB.
+- Volume labels `WIN-X64`, `WIN-ARM64` and `WIN-X86` for Windows images, otherwise the sanitized ISO label (fallback `STICKSMITH`).
+- GUI: "Copy files (Windows installer)" checkbox (ticked automatically for detected images), "Boot target:" dropdown with a grey note. New progress phases "Partitioning and formatting", "Copying files", "Splitting install.wim" and "Assigning drive letter".
+- CLI: `sticksmith info <IMAGE>` (no admin needed), `write --mode auto|raw|file-copy` and `write --bios` (older BIOS PCs: one FAT32 partition, install.wim split). Step lines are timestamped `[HH:MM:SS]`.
+- Format script guards: it re-checks the disk size, refuses system/boot disks, requires a USB bus (unless `--allow-non-usb`) and finds the partition by exact offset and size.
+
+- BIOS boot code for Windows x64/x86 images in file-copy mode (in both layouts). After the files are copied and verified, Sticksmith copies the image's own `boot\bootsect.exe` to a private temp folder, checks that it has a valid Microsoft Authenticode signature, runs `bootsect /nt60 <drive>: /mbr /force` against the FAT32 boot partition, and verifies sector 0 and the partition entries. A failure does not fail the write (the stick still boots on UEFI); the result is printed by the CLI and shown by the GUI. New progress phase "Installing BIOS boot code"; `sticksmith info` reports whether the image gets BIOS boot code.
+
+### Changed
+- Windows ISOs are no longer a "use Rufus or the Media Creation Tool" case: they are detected and copied as files by default. Forcing a raw write of one shows a warning.
+- An image with no boot signature is now a warning in the plan / confirmation text instead of a separate extra confirmation. The GUI shows a single confirmation dialog.
+- `--yes` skips the one confirmation prompt; `sticksmith write` now prints the plan before asking.
+
 ## [0.1.0] - 2026-12-02
 
 Initial release of Sticksmith.
