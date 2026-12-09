@@ -40,7 +40,7 @@ Most people want **Full**. Not sure which processor you have? **Settings → Sys
 Prefer not to install? Run `sticksmith-gui.exe` directly, or `sticksmith-gui.exe path\to\image.iso`. To remove everything later, run `uninstall.ps1`.
 
 > [!IMPORTANT]
-> Sticksmith writes images **raw**, like `dd` or Etcher. That is right for **Linux and rescue ISOs** (Ubuntu, Fedora, Debian, Alpine, Proxmox, GParted, ...) but **not for Windows install ISOs**. For those, use [Rufus](https://rufus.ie) or Microsoft's [Media Creation Tool](https://www.microsoft.com/software-download/windows11).
+> **Linux and rescue ISOs** (Ubuntu, Fedora, Debian, Alpine, Proxmox, GParted, ...) are written **raw**, byte for byte, like `dd` or Etcher. **Windows install ISOs** are detected automatically and their files are copied onto a stick that boots on UEFI PCs. For an older BIOS-only PC, choose **Older BIOS PCs** as the boot target.
 
 > [!WARNING]
 > Writing an image **erases everything** on the target drive. Check the drive name and size in the dialog before you click **Write**.
